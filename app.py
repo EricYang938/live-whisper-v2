@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import uuid
@@ -30,9 +32,11 @@ HOTWORDS_FILE = Path(os.getenv("HOTWORDS_FILE", str(BASE / "hotwords.txt")))
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE / "data")))
 DB_PATH = DATA_DIR / "company_vocab.sqlite3"
 TRANSCRIPT_DIR = DATA_DIR / "transcripts"
+RECORDING_DIR = DATA_DIR / "recordings"
+NAS_ENV_FILE = Path(os.getenv("NAS_ENV_FILE", "/home/user/.config/live-whisper-v2/nas.env"))
 SMALL_MODEL = os.getenv("WHISPER_MODEL", "small")
 WHISPER_MODEL_LABEL = os.getenv("WHISPER_MODEL_LABEL", "small")
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 APP_BUILD_DATE = "2026-12-07"
 SPEAKER_MODEL_DIR = Path(os.getenv("SPEAKER_MODEL_DIR", str(BASE / "models")))
 SPEAKER_SEGMENTATION_MODEL = SPEAKER_MODEL_DIR / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
@@ -98,7 +102,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS company_vocab (
               id INTEGER PRIMARY KEY, correct_term TEXT UNIQUE NOT NULL,
               pronunciations TEXT NOT NULL DEFAULT '', contexts TEXT NOT NULL DEFAULT '',
-              active INTEGER NOT NULL DEFAULT 1, realtime_support TEXT NOT NULL,
+              active INTEGER NOT NULL DEFAULT 1, realtime_support TEXT NOT NULL, scene_id TEXT NOT NULL DEFAULT 'all',
               created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
               updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
@@ -143,6 +147,9 @@ def init_db():
             if column not in segment_columns:
                 conn.execute(f"ALTER TABLE session_segments ADD COLUMN {column} {definition}")
         audit_columns = {row[1] for row in conn.execute("PRAGMA table_info(session_audit)")}
+        vocab_columns = {row[1] for row in conn.execute("PRAGMA table_info(company_vocab)")}
+        if "scene_id" not in vocab_columns:
+            conn.execute("ALTER TABLE company_vocab ADD COLUMN scene_id TEXT NOT NULL DEFAULT 'all'")
         if "scene_id" not in audit_columns:
             conn.execute("ALTER TABLE session_audit ADD COLUMN scene_id TEXT NOT NULL DEFAULT 'business'")
         if "scene_label" not in audit_columns:
@@ -158,10 +165,12 @@ def init_db():
                          ("migration_snapshot", json.dumps(snapshot, ensure_ascii=False)))
 
 
-def feedback_rules():
+def feedback_rules(scene_id: str | None = None):
+    scene_id, _ = scene_info(scene_id)
     with db() as conn:
         rows = conn.execute("""SELECT r.*, v.correct_term FROM vocab_feedback_rules r
-          JOIN company_vocab v ON v.id=r.vocab_id WHERE r.active=1 AND v.active=1 ORDER BY r.id""").fetchall()
+          JOIN company_vocab v ON v.id=r.vocab_id WHERE r.active=1 AND v.active=1
+          AND v.scene_id IN ('all', ?) ORDER BY r.id""", (scene_id,)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -172,17 +181,17 @@ def scene_info(scene_id: str | None) -> tuple[str, dict]:
 
 def vocabulary_snapshot(scene_id: str | None = None):
     scene_id, scene = scene_info(scene_id)
-    vocab = [dict(row) for row in list_vocab() if row["active"]]
-    rules = feedback_rules()
+    vocab = [dict(row) for row in list_vocab(scene_id) if row["active"]]
+    rules = feedback_rules(scene_id)
     hotwords = HOTWORDS_FILE.read_text(encoding="utf-8").splitlines() if HOTWORDS_FILE.exists() else []
     content = json.dumps({"scene": scene_id, "sceneTerms": scene["terms"], "vocab": vocab, "rules": rules, "hotwords": hotwords}, ensure_ascii=False, sort_keys=True)
     return str(uuid.uuid5(uuid.NAMESPACE_OID, content)), vocab, rules, hotwords, scene_id, scene
 
 
-def apply_feedback(text: str) -> tuple[str, list[dict]]:
+def apply_feedback(text: str, scene_id: str | None = None) -> tuple[str, list[dict]]:
     """Apply only enabled exact phrase corrections; preserve the ASR text separately."""
     output, applied = text, []
-    for rule in feedback_rules():
+    for rule in feedback_rules(scene_id):
         if rule["wrong_text"] and rule["wrong_text"] in output:
             output = output.replace(rule["wrong_text"], rule["correct_text"])
             applied.append({"rule_id": rule["id"], "wrong_text": rule["wrong_text"], "correct_text": rule["correct_text"], "context": rule["contexts"]})
@@ -210,19 +219,21 @@ def persist_segment(session_id: str, item: dict):
            item.get("speaker_id"), item.get("status", "final")))
 
 
-def list_vocab():
+def list_vocab(scene_id: str | None = None):
+    scene_id, _ = scene_info(scene_id)
     with db() as conn:
-        return [dict(row) for row in conn.execute("SELECT * FROM company_vocab ORDER BY active DESC, correct_term")]
+        return [dict(row) for row in conn.execute("SELECT * FROM company_vocab WHERE scene_id IN ('all', ?) ORDER BY active DESC, correct_term", (scene_id,))]
 
 
-def active_terms():
+def active_terms(scene_id: str | None = None):
+    scene_id, _ = scene_info(scene_id)
     with db() as conn:
-        return [row[0] for row in conn.execute("SELECT correct_term FROM company_vocab WHERE active=1 ORDER BY id")]
+        return [row[0] for row in conn.execute("SELECT correct_term FROM company_vocab WHERE active=1 AND scene_id IN ('all', ?) ORDER BY id", (scene_id,))]
 
 
 def term_prompt(scene_id: str | None = None):
     _, scene = scene_info(scene_id)
-    terms = "、".join(dict.fromkeys([*scene["terms"], *active_terms()]))
+    terms = "、".join(dict.fromkeys([*scene["terms"], *active_terms(scene_id)]))
     return f"術語：{terms}。" if terms else ""
 
 
@@ -241,6 +252,7 @@ class VocabInput(BaseModel):
     pronunciations: str = ""
     contexts: str = ""
     active: bool = True
+    scene_id: str = "all"
 
 
 class CorrectionInput(BaseModel):
@@ -369,6 +381,43 @@ def write_transcript(session_id: str):
     (TRANSCRIPT_DIR / f"{session_id}.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+def write_recording(session_id: str, samples: np.ndarray) -> Path:
+    RECORDING_DIR.mkdir(parents=True, exist_ok=True)
+    path = RECORDING_DIR / f"{session_id}.wav"
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1); out.setsampwidth(2); out.setframerate(SAMPLE_RATE)
+        out.writeframes(samples.astype("<i2", copy=False).tobytes())
+    return path
+
+
+def sync_to_nas(session_id: str, source: str, audio_path: Path | None):
+    """Copy each completed session to NAS; a failed copy never deletes local evidence."""
+    if not NAS_ENV_FILE.is_file():
+        LOG.warning("NAS sync skipped: configuration missing")
+        return
+    values = dict(line.strip().split("=", 1) for line in NAS_ENV_FILE.read_text().splitlines() if "=" in line)
+    required = ("NAS_HOST", "NAS_USER", "NAS_BASE", "NAS_PASSWORD")
+    if not all(values.get(key) for key in required):
+        LOG.warning("NAS sync skipped: incomplete configuration")
+        return
+    day = time.strftime("%Y-%m-%d")
+    remote = f"{values['NAS_BASE']}/{day}/{source}/{session_id}"
+    env = {**os.environ, "SSHPASS": values["NAS_PASSWORD"]}
+    ssh = ["sshpass", "-e", "ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=accept-new", f"{values['NAS_USER']}@{values['NAS_HOST']}"]
+    subprocess.run([*ssh, f"mkdir -p '{remote}'"], env=env, check=True, timeout=30)
+    files = [TRANSCRIPT_DIR / f"{session_id}.txt"] + ([audio_path] if audio_path and audio_path.is_file() else [])
+    # Synology's SSH service exposes legacy SCP but not the default SFTP subsystem.
+    subprocess.run(["sshpass", "-e", "scp", "-O", "-q", "-F", "/dev/null", "-o", "StrictHostKeyChecking=accept-new", *map(str, files), f"{values['NAS_USER']}@{values['NAS_HOST']}:{remote}/"], env=env, check=True, timeout=120)
+    LOG.info("NAS sync complete: %s", remote)
+
+
+async def sync_to_nas_background(session_id: str, source: str, audio_path: Path | None):
+    try:
+        await asyncio.get_running_loop().run_in_executor(decode_pool, sync_to_nas, session_id, source, audio_path)
+    except Exception:
+        LOG.exception("NAS sync failed for %s", session_id)
+
+
 def clean(text: str) -> str:
     value = converter.convert(text).strip()
     # Only normalize a fully observed code; never turn another AL code into AL-205.
@@ -404,7 +453,7 @@ def redo_small(samples: np.ndarray, scene_id: str = "business") -> tuple[str, st
             beam_size=5, condition_on_previous_text=False,
         )
         raw = clean("".join(s.text for s in segments))
-        processed, applied = apply_feedback(raw)
+        processed, applied = apply_feedback(raw, scene_id)
         return raw, processed, applied
     finally:
         path.unlink(missing_ok=True)
@@ -437,7 +486,7 @@ def transcribe_uploaded_file(path: Path, scene_id: str = "business") -> list[dic
         raw = clean(segment.text)
         if not raw:
             continue
-        text, applied = apply_feedback(raw)
+        text, applied = apply_feedback(raw, scene_id)
         output.append({"raw": raw, "text": text, "feedback_applied": applied,
                        "start": round(float(segment.start), 3), "end": round(float(segment.end), 3)})
     return output
@@ -582,6 +631,8 @@ async def refine_session_in_background(session: StreamSession):
         except Exception:
             LOG.exception("background refine failed for session %s segment %s", session.id, item["segment_id"])
     write_transcript(session.id)
+    audio_path = write_recording(session.id, session.audio)
+    await sync_to_nas_background(session.id, "realtime", audio_path)
 
 
 async def refine_worker():
@@ -634,12 +685,13 @@ def version():
 
 
 @app.get("/api/vocab")
-def get_vocab():
-    items = list_vocab()
-    rules = feedback_rules()
+def get_vocab(scene_id: str = "business"):
+    scene_id, scene = scene_info(scene_id)
+    items = list_vocab(scene_id)
+    rules = feedback_rules(scene_id)
     for item in items:
         item["feedback_rules"] = [rule for rule in rules if rule["vocab_id"] == item["id"]]
-    return {"items": items}
+    return {"scene": {"id": scene_id, **scene}, "items": items}
 
 
 def support_for(term: str) -> str:
@@ -654,9 +706,9 @@ def create_vocab(item: VocabInput):
     with db() as conn:
         try:
             conn.execute("""INSERT INTO company_vocab
-              (correct_term, pronunciations, contexts, active, realtime_support, updated_at)
-              VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""",
-              (term, item.pronunciations.strip(), item.contexts.strip(), int(item.active), support_for(term)))
+              (correct_term, pronunciations, contexts, active, realtime_support, scene_id, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+              (term, item.pronunciations.strip(), item.contexts.strip(), int(item.active), support_for(term), item.scene_id if item.scene_id in SCENE_VOCABS else "all"))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "term already exists")
     refresh_hotwords()
@@ -851,6 +903,9 @@ async def transcribe(file: UploadFile = File(...), scene_id: str = "business"):
             raise HTTPException(422, "音檔時長超過 60 分鐘上限")
 
         session_id = uuid.uuid4().hex[:12]
+        RECORDING_DIR.mkdir(parents=True, exist_ok=True)
+        stored_audio = RECORDING_DIR / f"{session_id}{suffix}"
+        shutil.copy2(path, stored_audio)
         vocab_version, _, rules, hotwords, scene_id, scene = vocabulary_snapshot(scene_id)
         with db() as conn:
             conn.execute("""INSERT INTO session_audit
@@ -884,6 +939,7 @@ async def transcribe(file: UploadFile = File(...), scene_id: str = "business"):
             conn.execute("UPDATE session_audit SET events_json=? WHERE session_id=?",
                          (json.dumps(events, ensure_ascii=False), session_id))
         write_transcript(session_id)
+        asyncio.create_task(sync_to_nas_background(session_id, "uploaded", stored_audio))
         return {"ok": True, "event": "final", "source": "uploaded_audio", "session_id": session_id,
                 "filename": filename, "durationSeconds": round(duration, 3), "segments": items,
                 "vocab_version": vocab_version, "scene": {"id": scene_id, **scene}, "diagnostics": events}
