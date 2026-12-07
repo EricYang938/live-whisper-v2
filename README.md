@@ -2,6 +2,8 @@
 
 Pi 5 上運行的本機會議逐字稿服務：Zipformer 提供即時字幕，faster-whisper `small` 產生最終逐字稿，並以本機聲紋分群標示 A／B／C 講者。
 
+在Raspberry Pi 5架設會議記錄系統，本地端可在隔離內網運作比起Web或App較安全
+
 ## 功能
 
 - 即時錄音與音檔匯入（MP3/AAC/OPUS/M4A）
