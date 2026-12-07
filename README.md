@@ -11,6 +11,8 @@ Pi 5 上運行的本機會議逐字稿服務：Zipformer 提供即時字幕，fa
 - 每個場景固定 10 個詞（5 個日常通用詞＋5 個領域常用詞）；選擇與詞庫快照會保存於該次 session
 - 自訂公司詞庫、回饋規則、SQLite 稽核紀錄
 
+完整規格請見 [docs/20261207_Live_Whisper_v2_規格書_v1.1.md](docs/20261207_Live_Whisper_v2_規格書_v1.1.md)。
+
 ## 部署
 
 服務目錄：`/home/user/live-whisper-v2`
