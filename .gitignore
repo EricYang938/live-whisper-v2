@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+data/
+models/
+cert/
+backups/
+benchmark*/
+*.m4a
+*.mp3
+*.aac
+*.opus
+*.wav
+*.log
+*.json
+hotwords.txt

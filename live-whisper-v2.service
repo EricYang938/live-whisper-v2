@@ -1,0 +1,21 @@
+[Unit]
+Description=Live Whisper v2 Zipformer streaming subtitles
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/live-whisper-v2
+Environment=ZIPFORMER_DIR=/home/user/live-whisper-bench/models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16
+Environment=WHISPER_MODEL=/opt/faster-whisper-models/models--Systran--faster-whisper-small/snapshots/536b0662742c02347bc0e980a01041f333bce120
+Environment=WHISPER_MODEL_LABEL=small
+Environment=HOTWORDS_FILE=/home/user/live-whisper-v2/hotwords.txt
+ExecStart=/home/user/live-whisper/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8444 --ssl-keyfile cert/key.pem --ssl-certfile cert/cert.pem
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
